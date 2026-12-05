@@ -18,25 +18,51 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Giới hạn tối đa 2 luồng gọi Edge-TTS cùng lúc để tránh bị Microsoft chặn
 edge_semaphore = asyncio.Semaphore(2)
 
 class TTSRequest(BaseModel):
     text: str
     voice: Optional[str] = "vi-VN-NamMinhNeural"
     rate: Optional[str] = "+0%"
+    pitch: Optional[str] = None
     speed: Optional[float] = None
 
-def normalize_voice(voice: Optional[str]) -> str:
-    if not voice:
-        return "vi-VN-NamMinhNeural"
-    v = voice.strip()
-    if v.endswith("Neural"):
-        return v
-    lower_v = v.lower()
-    if any(k in lower_v for k in ["hoaimy", "female", "nu", "nữ", "aoede", "kore", "leda"]):
-        return "vi-VN-HoaiMyNeural"
-    return "vi-VN-NamMinhNeural"
+def resolve_voice_config(voice: Optional[str], rate: Optional[str], pitch: Optional[str], speed: Optional[float]):
+    v = (voice or "vi-VN-NamMinhNeural").strip()
+    base_pitch = "+0Hz"
+    speed_multiplier = 1.0
+
+    # Preset giọng mới phong cách Review TikTok
+    if v == "vi-VN-NamTreReview":
+        actual_voice = "vi-VN-NamMinhNeural"
+        base_pitch = "+10Hz"
+        speed_multiplier = 1.12
+    elif v == "vi-VN-NuTreReview":
+        actual_voice = "vi-VN-HoaiMyNeural"
+        base_pitch = "+6Hz"
+        speed_multiplier = 1.08
+    elif v.endswith("Neural"):
+        actual_voice = v
+    else:
+        lower_v = v.lower()
+        if any(k in lower_v for k in ["hoaimy", "female", "nu", "nữ", "aoede", "kore", "leda"]):
+            actual_voice = "vi-VN-HoaiMyNeural"
+        else:
+            actual_voice = "vi-VN-NamMinhNeural"
+
+    final_pitch = pitch.strip() if pitch and pitch.strip() else base_pitch
+
+    if speed is not None:
+        effective_speed = speed * speed_multiplier
+        percent = int(round((effective_speed - 1.0) * 100))
+        final_rate = f"+{percent}%" if percent >= 0 else f"{percent}%"
+    elif rate and rate.strip() != "+0%":
+        final_rate = rate.strip()
+    else:
+        percent = int(round((speed_multiplier - 1.0) * 100))
+        final_rate = f"+{percent}%" if percent >= 0 else f"{percent}%"
+
+    return actual_voice, final_rate, final_pitch
 
 @app.get("/")
 def health_check():
@@ -48,18 +74,12 @@ async def generate_tts(req: TTSRequest):
     if not text:
         raise HTTPException(status_code=400, detail="Text is empty")
 
-    rate_str = req.rate or "+0%"
-    if req.speed is not None:
-        percent = int(round((req.speed - 1.0) * 100))
-        rate_str = f"+{percent}%" if percent >= 0 else f"{percent}%"
+    voice, rate_str, pitch_str = resolve_voice_config(req.voice, req.rate, req.pitch, req.speed)
 
-    voice = normalize_voice(req.voice)
-
-    # Thử tạo giọng Edge-TTS tối đa 3 lần để đảm bảo 100% đồng nhất 1 giọng
     async with edge_semaphore:
         for attempt in range(3):
             try:
-                communicate = edge_tts.Communicate(text, voice, rate=rate_str)
+                communicate = edge_tts.Communicate(text, voice, rate=rate_str, pitch=pitch_str)
                 audio_buffer = io.BytesIO()
                 async for chunk in communicate.stream():
                     if chunk["type"] == "audio":
@@ -72,7 +92,6 @@ async def generate_tts(req: TTSRequest):
                 if attempt < 2:
                     await asyncio.sleep(1.0 * (attempt + 1))
 
-    # Chỉ dùng gTTS khi cả 3 lần gọi Edge-TTS đều thất bại hoàn toàn
     try:
         tts = gTTS(text=text, lang="vi", slow=False)
         fallback_buffer = io.BytesIO()
