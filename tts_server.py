@@ -1,4 +1,5 @@
 import io
+import asyncio
 import edge_tts
 from gtts import gTTS
 from fastapi import FastAPI, HTTPException
@@ -17,6 +18,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Giới hạn tối đa 2 luồng gọi Edge-TTS cùng lúc để tránh bị Microsoft chặn
+edge_semaphore = asyncio.Semaphore(2)
+
 class TTSRequest(BaseModel):
     text: str
     voice: Optional[str] = "vi-VN-NamMinhNeural"
@@ -27,10 +31,8 @@ def normalize_voice(voice: Optional[str]) -> str:
     if not voice:
         return "vi-VN-NamMinhNeural"
     v = voice.strip()
-    # Nếu đã đúng chuẩn Edge-TTS (vd: vi-VN-NamMinhNeural, vi-VN-HoaiMyNeural)
     if v.endswith("Neural"):
         return v
-    # Tự động nhận diện giọng nữ nếu web gửi tên giọng khác
     lower_v = v.lower()
     if any(k in lower_v for k in ["hoaimy", "female", "nu", "nữ", "aoede", "kore", "leda"]):
         return "vi-VN-HoaiMyNeural"
@@ -53,20 +55,24 @@ async def generate_tts(req: TTSRequest):
 
     voice = normalize_voice(req.voice)
 
-    # Cách 1: Ưu tiên tạo giọng chất lượng cao bằng Edge-TTS
-    try:
-        communicate = edge_tts.Communicate(text, voice, rate=rate_str)
-        audio_buffer = io.BytesIO()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_buffer.write(chunk["data"])
-        if audio_buffer.getbuffer().nbytes > 0:
-            audio_buffer.seek(0)
-            return StreamingResponse(audio_buffer, media_type="audio/mpeg")
-    except Exception as e:
-        print(f"Edge-TTS error ({e}), switching to gTTS fallback...")
+    # Thử tạo giọng Edge-TTS tối đa 3 lần để đảm bảo 100% đồng nhất 1 giọng
+    async with edge_semaphore:
+        for attempt in range(3):
+            try:
+                communicate = edge_tts.Communicate(text, voice, rate=rate_str)
+                audio_buffer = io.BytesIO()
+                async for chunk in communicate.stream():
+                    if chunk["type"] == "audio":
+                        audio_buffer.write(chunk["data"])
+                if audio_buffer.getbuffer().nbytes > 0:
+                    audio_buffer.seek(0)
+                    return StreamingResponse(audio_buffer, media_type="audio/mpeg")
+            except Exception as e:
+                print(f"Edge-TTS attempt {attempt + 1} failed: {e}")
+                if attempt < 2:
+                    await asyncio.sleep(1.0 * (attempt + 1))
 
-    # Cách 2: Dự phòng tự động bằng gTTS (luôn tạo ra file MP3 thật, không bị lỗi 500)
+    # Chỉ dùng gTTS khi cả 3 lần gọi Edge-TTS đều thất bại hoàn toàn
     try:
         tts = gTTS(text=text, lang="vi", slow=False)
         fallback_buffer = io.BytesIO()
