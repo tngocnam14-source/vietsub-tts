@@ -32,7 +32,6 @@ def resolve_voice_config(voice: Optional[str], rate: Optional[str], pitch: Optio
     base_pitch = "+0Hz"
     speed_multiplier = 1.0
 
-    # Preset giọng mới phong cách Review TikTok
     if v == "vi-VN-NamTreReview":
         actual_voice = "vi-VN-NamMinhNeural"
         base_pitch = "+10Hz"
@@ -50,14 +49,26 @@ def resolve_voice_config(voice: Optional[str], rate: Optional[str], pitch: Optio
         else:
             actual_voice = "vi-VN-NamMinhNeural"
 
-    final_pitch = pitch.strip() if pitch and pitch.strip() else base_pitch
+    # Tự động chuẩn hóa pitch (tránh lỗi "0Hz" thiếu dấu +)
+    raw_pitch = pitch.strip() if pitch and pitch.strip() else base_pitch
+    if not raw_pitch.startswith(("+", "-")):
+        raw_pitch = f"+{raw_pitch}"
+    if not raw_pitch.endswith("Hz"):
+        raw_pitch = f"{raw_pitch}Hz"
+    final_pitch = raw_pitch
 
+    # Tự động chuẩn hóa rate (tránh lỗi "0%" thiếu dấu +)
     if speed is not None:
         effective_speed = speed * speed_multiplier
         percent = int(round((effective_speed - 1.0) * 100))
         final_rate = f"+{percent}%" if percent >= 0 else f"{percent}%"
-    elif rate and rate.strip() != "+0%":
-        final_rate = rate.strip()
+    elif rate and rate.strip():
+        r = rate.strip()
+        if not r.startswith(("+", "-")):
+            r = f"+{r}"
+        if not r.endswith("%"):
+            r = f"{r}%"
+        final_rate = r
     else:
         percent = int(round((speed_multiplier - 1.0) * 100))
         final_rate = f"+{percent}%" if percent >= 0 else f"{percent}%"
@@ -88,7 +99,7 @@ async def generate_tts(req: TTSRequest):
                     audio_buffer.seek(0)
                     return StreamingResponse(audio_buffer, media_type="audio/mpeg")
             except Exception as e:
-                print(f"Edge-TTS attempt {attempt + 1} failed: {e}")
+                print(f"Edge-TTS attempt {attempt + 1} failed ({voice}, {rate_str}, {pitch_str}): {e}")
                 if attempt < 2:
                     await asyncio.sleep(1.0 * (attempt + 1))
 
